@@ -48,9 +48,40 @@ theorem decode_length {b : Bytes} {r : Record} (h : decode b = some r) :
   · simp [hl] at h
   · simpa using hl
 
+/-- `leBytes` peels its least-significant byte off the front. -/
+theorem leBytes_succ (w n : Nat) :
+    leBytes (w + 1) n = UInt8.ofNat (n % 256) :: leBytes w (n / 256) := by
+  unfold leBytes
+  rw [List.range_succ_eq_map, List.map_cons, List.map_map]
+  congr 1
+  · simp [Nat.pow_zero]
+  · apply List.map_congr_left
+    intro i _
+    have hdiv : n / 256 ^ (i + 1) = (n / 256) / 256 ^ i := by
+      rw [Nat.pow_succ, Nat.div_div_eq_div_mul, Nat.mul_comm (256 ^ i) 256]
+    simp only [Function.comp_apply, hdiv]
+
 /-- Little-endian round trip. -/
 theorem readLe_leBytes (w n : Nat) (h : n < 256 ^ w) : readLe (leBytes w n) = n := by
-  sorry
+  induction w generalizing n with
+  | zero =>
+    simp only [Nat.pow_zero, Nat.lt_one_iff] at h
+    subst h; rfl
+  | succ w ih =>
+    have hlt : n / 256 < 256 ^ w := by
+      rw [Nat.pow_succ, Nat.mul_comm] at h; exact Nat.div_lt_of_lt_mul h
+    rw [leBytes_succ, readLe, ih (n / 256) hlt]
+    simp only [UInt8.toNat_ofNat']
+    omega
+
+/-- `readLe` of `k` bytes is below `256 ^ k`. -/
+theorem readLe_lt (bs : Bytes) : readLe bs < 256 ^ bs.length := by
+  induction bs with
+  | nil => decide
+  | cons b t ih =>
+    have hb : b.toNat < 256 := UInt8.toNat_lt b
+    simp only [readLe, List.length_cons, Nat.pow_succ]
+    omega
 
 /-- Round trip: decoding the packed bytes of a well-formed record gives the
 record back (`RegistryRecord::unpack(pack(r)) == r`). -/
