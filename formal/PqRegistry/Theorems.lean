@@ -330,6 +330,59 @@ theorem step_preserves_deposit_backed (hinv : DepositBacked env s)
     (hInj : ∀ a b, env.derive a = env.derive b → a = b)
     (hSigner : ∀ o, env.derive o ≠ c.authority)
     (h : step env s c ix = .ok s') : DepositBacked env s' := by
-  sorry
+  obtain ⟨-, hpda, -⟩ := step_ok_preconditions h
+  have hd := step_ok_dispatch h
+  intro o r ho
+  cases ix with
+  | register com sch =>
+    obtain ⟨-, -, -, -, -, rfl⟩ := stepRegister_ok hd
+    by_cases hoa : o = c.authority
+    · subst hoa
+      simp only [update, ↓reduceIte] at ho
+      cases ho
+      have hne : c.recordAddr ≠ c.authority := by rw [hpda]; exact hSigner c.authority
+      rw [← hpda]
+      simp only [move, hne, ↓reduceIte, ite_false, ite_true]
+      unfold registerTopUp
+      split <;> omega
+    · have hr : s.records o = some r := by
+        simpa only [update, hoa, ↓reduceIte, ite_false] using ho
+      have hbound := hinv o r hr
+      by_cases h1 : env.derive o = c.authority
+      · exact absurd h1 (hSigner o)
+      · by_cases h2 : env.derive o = c.recordAddr
+        · have hne : c.recordAddr ≠ c.authority := by
+            rw [hpda]; exact hSigner c.authority
+          have hbound2 : s.lamports c.recordAddr ≥ r.deposit := by rwa [h2] at hbound
+          rw [h2]
+          simp only [move, hne, ↓reduceIte, ite_false, ite_true]
+          omega
+        · simpa only [move, h1, h2, ↓reduceIte, ite_false] using hbound
+  | replace com sch =>
+    obtain ⟨r0, hr0, -, -, rfl⟩ := stepReplace_ok hd
+    by_cases hoa : o = c.authority
+    · subst hoa
+      simp only [update, ↓reduceIte] at ho
+      cases ho
+      exact hinv _ r0 hr0
+    · have hr : s.records o = some r := by
+        simpa only [update, hoa, ↓reduceIte, ite_false] using ho
+      exact hinv o r hr
+  | remove =>
+    obtain ⟨r0, -, -, -, rfl⟩ := stepRemove_ok hd
+    by_cases hoa : o = c.authority
+    · subst hoa
+      have hdel := remove_deletes h
+      rw [hdel] at ho
+      cases ho
+    · have hr : s.records o = some r := by
+        simpa only [update, hoa, ↓reduceIte, ite_false] using ho
+      have hbound := hinv o r hr
+      by_cases h1 : env.derive o = c.authority
+      · exact absurd h1 (hSigner o)
+      · by_cases h2 : env.derive o = c.recordAddr
+        · rw [hpda] at h2
+          exact absurd (hInj o c.authority h2) hoa
+        · simpa only [h1, h2, ↓reduceIte, ite_false] using hbound
 
 end PqRegistry
