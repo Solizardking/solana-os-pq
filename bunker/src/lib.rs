@@ -6,6 +6,9 @@ use sha2::{Digest, Sha256};
 use solana_falcon512::{Falcon512Pubkey, Falcon512Signature};
 use solana_xmss::{Signature as XmssSignature, VerifyingKey};
 
+mod daily;
+pub use daily::{DailyBudget, BudgetError};
+
 pub type Id = [u8; 32];
 pub type FalconKey = [u8; 897];
 pub type XmssKey = [u8; 41];
@@ -13,7 +16,7 @@ pub type XmssKey = [u8; 41];
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {
     InvalidConfig, InvalidSignature, Duplicate, Frozen, Expired,
-    InvalidAction, InvalidIndex, NotReady, Overflow, Replay, Pending,
+    InvalidAction, InvalidIndex, NotReady, Overflow, Replay, Pending, DailyBudget(BudgetError),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -68,11 +71,11 @@ fn context_hash(ctx: Context) -> Id {
 /// Roles: 0..2 Falcon; 3 spend XMSS; 4 freeze-only XMSS.
 pub fn registration_digest(
     ctx: Context, keys: &[FalconKey; 3], spend_key: &XmssKey,
-    guardian: &XmssKey, allowed: &Id, cap: u64, delay: u64, role: u8,
+    guardian: &XmssKey, allowed: &Id, cap: u64, daily_limit: u64, delay: u64, role: u8,
 ) -> Id {
-    hash(&[b"CLAWD/PQBUNKER/REGISTER/v1", &context_hash(ctx),
+    hash(&[b"CLAWD/PQBUNKER/REGISTER/v2", &context_hash(ctx),
         &keys[0], &keys[1], &keys[2], spend_key, guardian, allowed,
-        &cap.to_le_bytes(), &delay.to_le_bytes(), &[role]])
+        &cap.to_le_bytes(), &daily_limit.to_le_bytes(), &delay.to_le_bytes(), &[role]])
 }
 
 #[derive(Clone, Copy)]
@@ -93,6 +96,7 @@ pub struct Vault {
     guardian: XmssKey,
     allowed: Id,
     cap: u64,
+    budget: DailyBudget,
     delay: u64,
     nonce: u64,
     frozen: bool,
@@ -106,16 +110,16 @@ impl Vault {
     #[allow(clippy::too_many_arguments)]
     pub fn register(
         ctx: Context, keys: [FalconKey; 3], spend_key: XmssKey, guardian: XmssKey,
-        allowed: Id, cap: u64, delay: u64, falcon_pop: [&[u8]; 3],
+        allowed: Id, cap: u64, daily_limit: u64, delay: u64, falcon_pop: [&[u8]; 3],
         spend_pop: &[u8], guardian_pop: &[u8],
     ) -> Result<Self, Error> {
-        if cap == 0 || delay == 0 || spend_key == guardian ||
+        if cap == 0 || daily_limit < cap || delay == 0 || spend_key == guardian ||
             keys[0] == keys[1] || keys[0] == keys[2] || keys[1] == keys[2] ||
             [ctx.genesis, ctx.program, ctx.vault, allowed].contains(&[0; 32]) {
             return Err(Error::InvalidConfig);
         }
         let challenge = |role| registration_digest(ctx, &keys, &spend_key, &guardian,
-            &allowed, cap, delay, role);
+            &allowed, cap, daily_limit, delay, role);
         for (i, key) in keys.iter().enumerate() {
             if !verify_falcon(key, &challenge(i as u8), falcon_pop[i]) {
                 return Err(Error::InvalidSignature);
@@ -125,19 +129,20 @@ impl Vault {
         let mut guardian_leaves = [0; 32];
         consume(&mut spend_leaves, verify_xmss(&spend_key, &challenge(3), spend_pop)?)?;
         consume(&mut guardian_leaves, verify_xmss(&guardian, &challenge(4), guardian_pop)?)?;
-        Ok(Self { ctx, keys, spend_key, guardian, allowed, cap, delay, nonce: 0,
+        Ok(Self { ctx, keys, spend_key, guardian, allowed, cap, budget: DailyBudget::new(daily_limit).map_err(Error::DailyBudget)?, delay, nonce: 0,
             frozen: false, spend_leaves, guardian_leaves, proposal: None, last_slot: 0 })
     }
 
     pub fn nonce(&self) -> u64 { self.nonce }
     pub fn frozen(&self) -> bool { self.frozen }
+    pub fn budget(&self) -> DailyBudget { self.budget }
 
     fn check_slot(&self, slot: u64) -> Result<(), Error> {
         if slot < self.last_slot { Err(Error::Replay) } else { Ok(()) }
     }
 
     fn spend_digest(&self, p: Proposal) -> Id {
-        hash(&[b"CLAWD/PQBUNKER/SPEND/v1", &context_hash(self.ctx), &0u64.to_le_bytes(),
+        hash(&[b"CLAWD/PQBUNKER/SPEND/v2", &context_hash(self.ctx), &0u64.to_le_bytes(),
             &self.nonce.to_le_bytes(), &p.action.destination,
             &p.action.lamports.to_le_bytes(), &p.expiry.to_le_bytes()])
     }
@@ -204,12 +209,14 @@ impl Vault {
     }
 
     /// Returns a simulated authorized intent; does not transfer anything.
-    pub fn execute_model(&mut self, action: Spend, slot: u64) -> Result<Spend, Error> {
+    pub fn execute_model(&mut self, action: Spend, slot: u64, unix_timestamp: i64) -> Result<Spend, Error> {
         let p = self.active(slot)?;
         if p.action != action { return Err(Error::InvalidAction); }
         if p.approvals.count_ones() < 2 || !p.hybrid ||
             p.eta.map_or(true, |eta| slot < eta) { return Err(Error::NotReady); }
         let next = self.nonce.checked_add(1).ok_or(Error::Overflow)?;
+        let budget = self.budget.debit(action.lamports, unix_timestamp).map_err(Error::DailyBudget)?;
+        self.budget = budget;
         self.nonce = next;
         self.proposal = None;
         self.last_slot = slot;
@@ -228,7 +235,7 @@ impl Vault {
     }
 
     pub fn freeze_digest(&self) -> Id {
-        hash(&[b"CLAWD/PQBUNKER/FREEZE/v1", &context_hash(self.ctx),
+        hash(&[b"CLAWD/PQBUNKER/FREEZE/v2", &context_hash(self.ctx),
             &self.nonce.to_le_bytes()])
     }
 
@@ -256,7 +263,7 @@ mod tests {
     fn fixture() -> Vault {
         Vault { ctx: Context { genesis: [1;32], program: [2;32], vault: [3;32] },
             keys: [[0;897];3], spend_key: [0;41], guardian: [1;41], allowed: [4;32],
-            cap: 100, delay: 10, nonce: 0, frozen: false, spend_leaves: [0;32],
+            cap: 100, budget: DailyBudget::new(150).unwrap(), delay: 10, nonce: 0, frozen: false, spend_leaves: [0;32],
             guardian_leaves: [0;32], proposal: None, last_slot: 0 }
     }
 
@@ -280,7 +287,7 @@ mod tests {
     fn rejects_duplicate_registration_keys() {
         let v = fixture();
         assert!(matches!(Vault::register(v.ctx, v.keys, v.spend_key, v.guardian,
-            v.allowed, v.cap, v.delay, [&[];3], &[], &[]), Err(Error::InvalidConfig)));
+            v.allowed, v.cap, v.budget.limit(), v.delay, [&[];3], &[], &[]), Err(Error::InvalidConfig)));
     }
 
     #[test]
@@ -290,7 +297,7 @@ mod tests {
         assert_eq!(v.approve_falcon(3, &[], 2), Err(Error::InvalidIndex));
         assert_eq!(v.approve_falcon(0, &[], 2), Err(Error::InvalidSignature));
         assert_eq!(v.approve_xmss(&[], 2), Err(Error::InvalidSignature));
-        assert_eq!(v.execute_model(action(), 99), Err(Error::NotReady));
+        assert_eq!(v.execute_model(action(), 99, 99), Err(Error::NotReady));
     }
 
     #[test]
@@ -304,8 +311,8 @@ mod tests {
                 p.hybrid = hybrid;
                 v.ready(&mut p, 2).unwrap();
                 v.proposal = Some(p);
-                assert_eq!(v.execute_model(action(), 11), Err(Error::NotReady));
-                let result = v.execute_model(action(), 12);
+                assert_eq!(v.execute_model(action(), 11, 11), Err(Error::NotReady));
+                let result = v.execute_model(action(), 12, 12);
                 assert_eq!(result.is_ok(), mask.count_ones() >= 2 && hybrid);
             }
         }
@@ -319,10 +326,34 @@ mod tests {
         p.approvals = 3; p.hybrid = true;
         v.ready(&mut p, 2).unwrap(); v.proposal = Some(p);
         assert_eq!(v.approve_falcon(0, &[], 3), Err(Error::Duplicate));
-        assert_eq!(v.execute_model(Spend { lamports: 51, ..action() }, 12), Err(Error::InvalidAction));
-        assert_eq!(v.execute_model(action(), 12), Ok(action()));
+        assert_eq!(v.execute_model(Spend { lamports: 51, ..action() }, 12, 12), Err(Error::InvalidAction));
+        assert_eq!(v.execute_model(action(), 12, 12), Ok(action()));
         assert_eq!(v.nonce(), 1);
-        assert_eq!(v.execute_model(action(), 12), Err(Error::NotReady));
+        assert_eq!(v.execute_model(action(), 12, 12), Err(Error::NotReady));
+    }
+
+    #[test]
+    fn cumulative_cap_rejects_without_state_mutation_then_rolls_over() {
+        let mut v = fixture();
+        let spend = Spend { destination: [4;32], lamports: 100 };
+        let prepare = |v: &mut Vault, slot: u64| {
+            v.propose(spend, slot + 100, slot).unwrap();
+            let mut p = v.proposal.unwrap();
+            p.approvals = 3; p.hybrid = true;
+            v.ready(&mut p, slot).unwrap();
+            v.proposal = Some(p);
+        };
+        prepare(&mut v,1);
+        assert_eq!(v.execute_model(spend,11,86399),Ok(spend));
+        assert_eq!(v.budget().spent(),100);
+        prepare(&mut v,12);
+        let snapshot = v.budget();
+        assert_eq!(v.execute_model(spend,22,86399),Err(Error::DailyBudget(BudgetError::Limit)));
+        assert_eq!(v.budget(),snapshot);
+        assert_eq!(v.nonce(),1);
+        assert_eq!(v.execute_model(spend,22,86400),Ok(spend));
+        assert_eq!(v.budget().spent(),100);
+        assert_eq!(v.nonce(),2);
     }
 
     #[test]
@@ -379,11 +410,11 @@ mod hybrid_integration {
         let keys: [FalconKey;3] = std::array::from_fn(|i| pairs[i].0.as_bytes().try_into().unwrap());
         let ctx = Context { genesis: [1;32], program: [2;32], vault: [3;32] };
         let allowed = [4;32];
-        let challenge = |role| registration_digest(ctx,&keys,&spend_key,&guardian,&allowed,100,10,role);
+        let challenge = |role| registration_digest(ctx,&keys,&spend_key,&guardian,&allowed,100,150,10,role);
         let pops: [[u8;666];3] = std::array::from_fn(|i| sign(&pairs[i].1,&challenge(i as u8)));
         let pop = xmss.sign(&challenge(3)).unwrap();
         let gpop = guard.sign(&challenge(4)).unwrap();
-        let mut v = Vault::register(ctx, keys, spend_key, guardian, allowed, 100, 10,
+        let mut v = Vault::register(ctx, keys, spend_key, guardian, allowed, 100, 150, 10,
             [&pops[0],&pops[1],&pops[2]], pop.as_bytes(), gpop.as_bytes()).unwrap();
         let action = Spend { destination: allowed, lamports: 50 };
         let digest = v.propose(action,100,1).unwrap();
@@ -392,17 +423,17 @@ mod hybrid_integration {
         v.approve_falcon(0,&f0,2).unwrap();
         assert_eq!(v.approve_falcon(1,&f0,2),Err(Error::InvalidSignature));
         v.approve_falcon(1,&f1,3).unwrap();
-        assert_eq!(v.execute_model(action,20),Err(Error::NotReady));
+        assert_eq!(v.execute_model(action, 20, 20),Err(Error::NotReady));
         let xsig = xmss.sign(&digest).unwrap();
         v.approve_xmss(xsig.as_bytes(),20).unwrap();
-        assert_eq!(v.execute_model(action,29),Err(Error::NotReady));
-        assert_eq!(v.execute_model(action,30),Ok(action));
+        assert_eq!(v.execute_model(action, 29, 29),Err(Error::NotReady));
+        assert_eq!(v.execute_model(action, 30, 30),Ok(action));
         let new_digest = v.propose(action,120,31).unwrap();
         assert_ne!(digest,new_digest);
         assert_eq!(v.approve_falcon(0,&f0,32),Err(Error::InvalidSignature));
         assert_eq!(v.approve_xmss(xsig.as_bytes(),32),Err(Error::InvalidSignature));
         let freeze = guard.sign(&v.freeze_digest()).unwrap();
         v.freeze(freeze.as_bytes(),33).unwrap();
-        assert_eq!(v.execute_model(action,100),Err(Error::Frozen));
+        assert_eq!(v.execute_model(action, 100, 100),Err(Error::Frozen));
     }
 }
