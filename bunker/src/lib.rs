@@ -353,3 +353,56 @@ mod tests {
         assert_eq!(v.propose(action(), 100, 1), Err(Error::Frozen));
     }
 }
+
+#[cfg(test)]
+mod hybrid_integration {
+    use super::*;
+    use pqcrypto_falcon::falcon512;
+    use pqcrypto_traits::sign::{PublicKey as _, DetachedSignature as _};
+    use solana_xmss::SigningKey;
+
+    fn sign(sk: &falcon512::SecretKey, digest: &Id) -> [u8;666] {
+        let sig = falcon512::detached_sign(digest, sk);
+        let mut wire = [0;666];
+        wire[..sig.as_bytes().len()].copy_from_slice(sig.as_bytes());
+        wire
+    }
+
+    #[test]
+    fn genuine_hybrid_registration_spend_and_freeze() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut xmss = SigningKey::create(tmp.path().join("spend.key")).unwrap();
+        let mut guard = SigningKey::create(tmp.path().join("guardian.key")).unwrap();
+        let spend_key = xmss.verifying_key().to_bytes();
+        let guardian = guard.verifying_key().to_bytes();
+        let pairs = [falcon512::keypair(), falcon512::keypair(), falcon512::keypair()];
+        let keys: [FalconKey;3] = std::array::from_fn(|i| pairs[i].0.as_bytes().try_into().unwrap());
+        let ctx = Context { genesis: [1;32], program: [2;32], vault: [3;32] };
+        let allowed = [4;32];
+        let challenge = |role| registration_digest(ctx,&keys,&spend_key,&guardian,&allowed,100,10,role);
+        let pops: [[u8;666];3] = std::array::from_fn(|i| sign(&pairs[i].1,&challenge(i as u8)));
+        let pop = xmss.sign(&challenge(3)).unwrap();
+        let gpop = guard.sign(&challenge(4)).unwrap();
+        let mut v = Vault::register(ctx, keys, spend_key, guardian, allowed, 100, 10,
+            [&pops[0],&pops[1],&pops[2]], pop.as_bytes(), gpop.as_bytes()).unwrap();
+        let action = Spend { destination: allowed, lamports: 50 };
+        let digest = v.propose(action,100,1).unwrap();
+        let f0 = sign(&pairs[0].1,&digest);
+        let f1 = sign(&pairs[1].1,&digest);
+        v.approve_falcon(0,&f0,2).unwrap();
+        assert_eq!(v.approve_falcon(1,&f0,2),Err(Error::InvalidSignature));
+        v.approve_falcon(1,&f1,3).unwrap();
+        assert_eq!(v.execute_model(action,20),Err(Error::NotReady));
+        let xsig = xmss.sign(&digest).unwrap();
+        v.approve_xmss(xsig.as_bytes(),20).unwrap();
+        assert_eq!(v.execute_model(action,29),Err(Error::NotReady));
+        assert_eq!(v.execute_model(action,30),Ok(action));
+        let new_digest = v.propose(action,120,31).unwrap();
+        assert_ne!(digest,new_digest);
+        assert_eq!(v.approve_falcon(0,&f0,32),Err(Error::InvalidSignature));
+        assert_eq!(v.approve_xmss(xsig.as_bytes(),32),Err(Error::InvalidSignature));
+        let freeze = guard.sign(&v.freeze_digest()).unwrap();
+        v.freeze(freeze.as_bytes(),33).unwrap();
+        assert_eq!(v.execute_model(action,100),Err(Error::Frozen));
+    }
+}

@@ -1,0 +1,12 @@
+[package]
+name = "clawd-bunker-registry-bridge"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+[workspace]
+[dependencies]
+clawd-pq-key-registry-interface = { path = "../../registry/clawd-pq-key-registry-interface" }
+clawd-pq-signatures = { path = "../../signatures", default-features = false, features = ["falcon"] }
+solana-address = { version = "2.9", features = ["curve25519", "decode", "std"] }
+sha2 = "0.10"

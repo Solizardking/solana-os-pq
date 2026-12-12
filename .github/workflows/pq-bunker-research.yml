@@ -17,3 +17,5 @@ jobs:
           persist-credentials: false
       - run: rustc --version && cargo --version
       - run: cargo test --manifest-path bunker/Cargo.toml
+
+      - run: cargo test --manifest-path bunker/registry-bridge/Cargo.toml
